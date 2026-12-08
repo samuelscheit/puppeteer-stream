@@ -1,4 +1,4 @@
-const { launch, getStream } = require("../dist/PuppeteerStream");
+const { launch, getStream, wss } = require("../dist/PuppeteerStream");
 const fs = require("fs");
 const utils = require("../tests/_utils");
 
@@ -26,8 +26,9 @@ async function test() {
 
 	stream.pipe(file);
 	setTimeout(async () => {
-		await stream.destroy();
+		await stream.stop();
 		await browser.close();
+		(await wss).close();
 		file.close();
 		console.log("finished");
 	}, 1000 * 10);

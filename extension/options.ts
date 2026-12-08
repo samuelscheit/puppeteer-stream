@@ -1,13 +1,15 @@
-const recorders = {} as Record<string, MediaRecorder>;
+const recorders: Record<number, MediaRecorder> = {};
+const audioContexts: Record<number, AudioContext> = {};
 
 export type RecordingOptions = {
 	index: number;
 	video: boolean;
 	audio: boolean;
+	audioPlayback?: boolean;
 	frameSize: number;
-	audioBitsPerSecond: number;
-	videoBitsPerSecond: number;
-	bitsPerSecond: number;
+	audioBitsPerSecond?: number;
+	videoBitsPerSecond?: number;
+	bitsPerSecond?: number;
 	mimeType: string;
 	videoConstraints?: chrome.tabCapture.MediaStreamConstraint;
 	audioConstraints?: chrome.tabCapture.MediaStreamConstraint;
@@ -15,10 +17,16 @@ export type RecordingOptions = {
 	tabId: number;
 };
 
+declare global {
+	var START_RECORDING: (options: RecordingOptions) => Promise<void>;
+	var STOP_RECORDING: (index: number) => Promise<void>;
+}
+
 const START_RECORDING = async ({
 	index,
 	video,
 	audio,
+	audioPlayback,
 	frameSize,
 	audioBitsPerSecond,
 	videoBitsPerSecond,
@@ -35,6 +43,7 @@ const START_RECORDING = async ({
 			index,
 			video,
 			audio,
+			audioPlayback,
 			frameSize,
 			audioBitsPerSecond,
 			videoBitsPerSecond,
@@ -46,83 +55,149 @@ const START_RECORDING = async ({
 		})
 	);
 
-	const client = new WebSocket(`ws://localhost:${window.location.hash.substring(1)}/?index=${index}`, []);
+	const port = window.location.hash.substring(1);
+	const client = new WebSocket(`ws://127.0.0.1:${port}/?index=${index}`, []);
 
-	await new Promise<void>((resolve) => {
-		if (client.readyState === WebSocket.OPEN) resolve();
-		client.addEventListener("open", () => resolve());
-	});
-
-	const stream = await new Promise<MediaStream>((resolve, reject) => {
-		chrome.tabCapture.capture(
-			{
-				audio,
-				video,
-				audioConstraints,
-				videoConstraints,
-			},
-			(stream) => {
-				if (chrome.runtime.lastError || !stream) {
-					reject(chrome.runtime.lastError?.message);
-				} else {
-					resolve(stream);
-				}
-			}
+	await new Promise<void>((resolve, reject) => {
+		if (client.readyState === WebSocket.OPEN) {
+			resolve();
+			return;
+		}
+		client.addEventListener("open", () => resolve(), { once: true });
+		client.addEventListener(
+			"error",
+			() => reject(new Error(`WebSocket connection failed on port ${port}`)),
+			{ once: true }
+		);
+		client.addEventListener(
+			"close",
+			() => reject(new Error(`WebSocket closed before opening on port ${port}`)),
+			{ once: true }
 		);
 	});
 
-	// somtimes needed to sync audio and video
+	let stream: MediaStream;
+	try {
+		stream = await new Promise<MediaStream>((resolve, reject) => {
+			chrome.tabCapture.capture(
+				{
+					audio,
+					video,
+					audioConstraints,
+					videoConstraints,
+				},
+				(capturedStream) => {
+					if (chrome.runtime.lastError || !capturedStream) {
+						reject(
+							new Error(
+								chrome.runtime.lastError?.message ||
+									"Failed to capture tab stream"
+							)
+						);
+					} else {
+						resolve(capturedStream);
+					}
+				}
+			);
+		});
+	} catch (err) {
+		if (client.readyState === WebSocket.OPEN || client.readyState === WebSocket.CONNECTING) {
+			client.close();
+		}
+		throw err;
+	}
+
+	// sometimes needed to sync audio and video
 	if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
 
-	const recorder = new MediaRecorder(stream, {
-		audioBitsPerSecond,
-		videoBitsPerSecond,
-		bitsPerSecond,
-		mimeType,
-	});
-
-	let pendingOperations = 0;
-	let stopCalled = false;
-
-	recorder.ondataavailable = async (e) => {
-		if (!e.data.size) return;
-		pendingOperations++;
-
-		try {
-			const buffer = await e.data.arrayBuffer();
-			client.send(buffer);
-		} catch (err) {}
-
-		pendingOperations--;
-		if (stopCalled && pendingOperations === 0) {
-			if (client.readyState === WebSocket.OPEN) client.close();
+	let audioCtx: AudioContext | undefined;
+	let recorder: MediaRecorder;
+	try {
+		// Route captured audio back to speakers for real-time playback when requested
+		if (audio && audioPlayback && stream.getAudioTracks().length > 0) {
+			audioCtx = new AudioContext();
+			const source = audioCtx.createMediaStreamSource(stream);
+			source.connect(audioCtx.destination);
+			audioContexts[index] = audioCtx;
 		}
+
+		recorder = new MediaRecorder(stream, {
+			audioBitsPerSecond,
+			videoBitsPerSecond,
+			bitsPerSecond,
+			mimeType,
+		});
+	} catch (err) {
+		stream.getTracks().forEach((track) => track.stop());
+		if (audioCtx) {
+			audioCtx.close().catch(() => {});
+			delete audioContexts[index];
+		}
+		if (client.readyState === WebSocket.OPEN || client.readyState === WebSocket.CONNECTING) {
+			client.close();
+		}
+		throw err;
+	}
+
+	// Serialize chunk conversions so WebSocket frames are always sent strictly in order
+	let sendChain: Promise<void> = Promise.resolve();
+
+	recorder.ondataavailable = (e) => {
+		if (!e.data.size) return;
+		sendChain = sendChain.then(async () => {
+			try {
+				const buffer = await e.data.arrayBuffer();
+				if (client.readyState === WebSocket.OPEN) {
+					client.send(buffer);
+				}
+			} catch {
+				// Ignore errors if socket is already closing
+			}
+		});
 	};
 
 	recorders[index] = recorder;
-	// TODO: recorder onerror
 
-	recorder.onerror = () => recorder.stop();
-
-	recorder.onstop = function () {
-		try {
-			const tracks = stream.getTracks();
-
-			tracks.forEach(function (track) {
-				track.stop();
-			});
-
-			stopCalled = true;
-			if (pendingOperations === 0) {
-				if (client.readyState === WebSocket.OPEN) client.close();
-			}
-		} catch (error) {}
+	recorder.onerror = () => {
+		if (recorder.state !== "inactive") {
+			recorder.stop();
+		}
 	};
 
-	stream.onremovetrack = () => {
+	recorder.onstop = () => {
 		try {
-			recorder.stop();
-		} catch (error) {}
+			stream.getTracks().forEach((track) => track.stop());
+		} catch {}
+
+		if (audioCtx) {
+			audioCtx.close().catch(() => {});
+			delete audioContexts[index];
+		}
+		delete recorders[index];
+
+		// Wait for all queued chunks (including the final flush from recorder.stop())
+		// before closing the WebSocket.
+		sendChain.finally(() => {
+			if (client.readyState === WebSocket.OPEN) {
+				client.close(1000, "recording stopped");
+			}
+		});
+	};
+
+	client.addEventListener("close", () => {
+		if (recorder.state !== "inactive") {
+			try {
+				recorder.stop();
+			} catch {}
+		}
+	});
+
+	stream.onremovetrack = () => {
+		if (recorder.state !== "inactive") {
+			try {
+				recorder.stop();
+			} catch {}
+		}
 	};
 
 	recorder.start(frameSize);
@@ -130,10 +205,10 @@ const START_RECORDING = async ({
 
 const STOP_RECORDING = async (index: number) => {
 	console.log("[PUPPETEER_STREAM] STOP_RECORDING", index);
-	if (!recorders[index]) return;
-	if (recorders[index].state === "inactive") return;
+	const recorder = recorders[index];
+	if (!recorder || recorder.state === "inactive") return;
 
-	recorders[index].stop();
+	recorder.stop();
 };
 
 globalThis.START_RECORDING = START_RECORDING;

@@ -1,10 +1,11 @@
 {
 	"include": ["./options.ts", "./background.ts"],
 	"compilerOptions": {
-		"target": "ES2017",
+		"target": "ES2022",
 		"module": "ESNext",
-		"lib": ["ES2015", "DOM"],
+		"lib": ["ES2022", "DOM"],
 		"types": ["chrome"],
+		"strict": true,
 		"skipLibCheck": true,
 		"declaration": false,
 		"allowJs": false

@@ -4,113 +4,173 @@ import {
 	Browser,
 	Page,
 } from "puppeteer-core";
+import * as fs from "fs";
+import * as os from "os";
 import * as path from "path";
 import { Transform } from "stream";
 import WebSocket, { WebSocketServer } from "ws";
 import { IncomingMessage } from "http";
+import { AddressInfo } from "net";
 
 const extensionId = "jjndjgheafjngoipoacpjgeicjeomjli";
+const extensionFiles = ["manifest.json", "options.html", "options.js", "background.js"];
 let currentIndex = 0;
-type StreamLaunchOptions = LaunchOptions & {
-		allowIncognito?: boolean;
-	} & {
-		startDelay?: number;
-	} & {
-		closeDelay?: number;
-	} & {
-		extensionPath?: string;
-	};
 let port: number;
+let cachedExtractedExtensionPath: string | undefined;
 
-export const wss = (async () => {
-	for (let i = 55200; i <= 65535; i++) {
-		const ws = new WebSocketServer({ port: i });
-		const promise = await Promise.race([
-			new Promise((resolve) => {
-				ws.on("error", (e: any) => {
-					resolve(!e.message.includes("EADDRINUSE"));
-				});
-			}),
-			new Promise((resolve) => {
-				ws.on("listening", () => {
-					resolve(true);
-				});
-			}),
-		]);
-		if (promise) {
-			port = i;
-			return ws;
+export type StreamLaunchOptions = Omit<LaunchOptions, "headless"> & {
+	headless?: boolean | "new" | "shell";
+	allowIncognito?: boolean;
+	startDelay?: number;
+	closeDelay?: number;
+	extensionPath?: string;
+};
+
+export interface PuppeteerLauncher {
+	launch: (options?: LaunchOptions) => Promise<Browser>;
+	[key: string]: unknown;
+}
+
+export const wss: Promise<WebSocketServer> = new Promise((resolve, reject) => {
+	const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+	server.once("listening", () => {
+		const address = server.address() as AddressInfo;
+		port = address.port;
+		resolve(server);
+	});
+	server.once("error", reject);
+});
+
+export function resolveExtensionPath(customPath?: string): string {
+	const sourcePath = customPath || path.join(__dirname, "..", "extension");
+	// Chrome cannot load unpacked extensions directly from Yarn PnP virtual zip archives
+	const isPnpVirtualPath = "pnp" in process.versions || sourcePath.includes(".zip");
+	if (!isPnpVirtualPath) {
+		return sourcePath;
+	}
+
+	if (
+		cachedExtractedExtensionPath &&
+		fs.existsSync(path.join(cachedExtractedExtensionPath, "manifest.json"))
+	) {
+		return cachedExtractedExtensionPath;
+	}
+
+	const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "puppeteer-stream-ext-"));
+	for (const file of extensionFiles) {
+		const srcFile = path.join(sourcePath, file);
+		if (fs.existsSync(srcFile)) {
+			fs.copyFileSync(srcFile, path.join(tempDir, file));
 		}
 	}
-})();
+	cachedExtractedExtensionPath = tempDir;
+	return tempDir;
+}
 
+export async function launch(opts?: StreamLaunchOptions): Promise<Browser>;
 export async function launch(
-	arg1: StreamLaunchOptions | { launch?: Function; [key: string]: any },
+	puppeteer: PuppeteerLauncher,
 	opts?: StreamLaunchOptions
+): Promise<Browser>;
+export async function launch(
+	arg1?: StreamLaunchOptions | PuppeteerLauncher,
+	arg2?: StreamLaunchOptions
 ): Promise<Browser> {
-	//if puppeteer library is not passed as first argument, then first argument is options
-	// @ts-ignore
-	if (typeof arg1.launch != "function") opts = arg1;
+	const hasCustomLauncher =
+		typeof arg1 === "object" && arg1 !== null && typeof (arg1 as PuppeteerLauncher).launch === "function";
 
-	if (!opts) opts = {};
-	if (!opts.args) opts.args = [];
+	const rawOpts: StreamLaunchOptions = hasCustomLauncher
+		? arg2 || {}
+		: (arg1 as StreamLaunchOptions) || {};
+
+	const {
+		allowIncognito,
+		startDelay,
+		closeDelay,
+		extensionPath: customExtensionPath,
+		headless,
+		...restOpts
+	} = rawOpts;
+
+	const launchOpts: LaunchOptions = {
+		...restOpts,
+		args: [...(rawOpts.args || [])],
+	};
+	const args = launchOpts.args!;
 
 	function addToArgs(arg: string, value?: string) {
 		if (!value) {
-			if (opts.args.includes(arg)) return;
-			return opts.args.push(arg);
+			if (args.includes(arg)) return;
+			args.push(arg);
+			return;
 		}
 		let found = false;
-		opts.args = opts.args.map((x) => {
-			if (x.includes(arg)) {
+		for (let i = 0; i < args.length; i++) {
+			if (args[i].startsWith(arg)) {
 				found = true;
-				return x + "," + value;
+				args[i] = args[i] + "," + value;
 			}
-			return x;
-		});
-		if (!found) opts.args.push(arg + value);
+		}
+		if (!found) args.push(arg + value);
 	}
 
-	if (!Array.isArray(opts.enableExtensions)) opts.enableExtensions = [];
-
-	opts.enableExtensions.push(path.join(__dirname, "..", "extension"));
-	opts.pipe = true;
+	const extensionPath = resolveExtensionPath(customExtensionPath);
+	const existingExtensions = Array.isArray(rawOpts.enableExtensions)
+		? [...rawOpts.enableExtensions]
+		: [];
+	if (!existingExtensions.includes(extensionPath)) {
+		existingExtensions.push(extensionPath);
+	}
+	launchOpts.enableExtensions = existingExtensions;
+	launchOpts.pipe = true;
 
 	addToArgs("--autoplay-policy=no-user-gesture-required");
 	addToArgs("--auto-accept-this-tab-capture");
 	addToArgs(`--allowlisted-extension-id=${extensionId}`);
 
-	if (opts.defaultViewport?.width && opts.defaultViewport?.height) {
-		opts.args.push(`--window-size=${opts.defaultViewport.width},${opts.defaultViewport.height}`);
-		opts.args.push(`--ozone-override-screen-size=${opts.defaultViewport.width},${opts.defaultViewport.height}`);
+	if (launchOpts.defaultViewport?.width && launchOpts.defaultViewport?.height) {
+		const { width, height } = launchOpts.defaultViewport;
+		if (!args.some((a) => a.startsWith("--window-size="))) {
+			args.push(`--window-size=${width},${height}`);
+		}
+		if (!args.some((a) => a.startsWith("--ozone-override-screen-size="))) {
+			args.push(`--ozone-override-screen-size=${width},${height}`);
+		}
+		// Ensure Chrome 136+ headless mode uses the requested resolution instead of 800x600 on Windows/macOS
+		if (!args.some((a) => a.startsWith("--screen-info="))) {
+			args.push(`--screen-info={0,0 ${width}x${height}}`);
+		}
 	}
 
-	// @ts-ignore
-	opts.headless = opts.headless === "new" ? "new" : false;
+	const isHeadless = headless === true || headless === "new" || headless === "shell";
+	launchOpts.headless = isHeadless;
 
-	if (opts.headless) {
-		if (!opts.ignoreDefaultArgs) opts.ignoreDefaultArgs = [];
-
-		if (Array.isArray(opts.ignoreDefaultArgs) && !opts.ignoreDefaultArgs.includes("--mute-audio"))
-			opts.ignoreDefaultArgs.push("--mute-audio");
-
-		if (!opts.args.includes("--headless=new")) opts.args.push("--headless=new");
+	if (isHeadless) {
+		if (launchOpts.ignoreDefaultArgs !== true) {
+			const ignoreArgs = Array.isArray(launchOpts.ignoreDefaultArgs)
+				? [...launchOpts.ignoreDefaultArgs]
+				: [];
+			if (!ignoreArgs.includes("--mute-audio")) {
+				ignoreArgs.push("--mute-audio");
+			}
+			launchOpts.ignoreDefaultArgs = ignoreArgs;
+		}
 	}
 
-	let browser: Browser;
+	// Ensure WebSocket server is listening and port is assigned before opening the extension page
+	await wss;
 
-	// @ts-ignore
-	if (typeof arg1.launch == "function") {
-		// @ts-ignore
-		browser = await arg1.launch(opts);
-	} else {
-		browser = await puppeteerLaunch(opts);
+	const browser: Browser = hasCustomLauncher
+		? await (arg1 as PuppeteerLauncher).launch(launchOpts)
+		: await puppeteerLaunch(launchOpts);
+
+	// Delay to let Chrome initialize the unpacked extension
+	const delayMs = startDelay ?? 250;
+	if (delayMs > 0) {
+		await new Promise((r) => setTimeout(r, delayMs));
 	}
 
-	// Delay to let Chrome load the extension
-	await new Promise((r) => setTimeout(r, opts.startDelay || 250));
-
-	if (opts.allowIncognito) {
+	if (allowIncognito) {
 		const settings = await browser.newPage();
 		await settings.goto(`chrome://extensions/?id=${extensionId}`);
 		await settings.evaluate(() => {
@@ -126,23 +186,31 @@ export async function launch(
 		await settings.close();
 	}
 
-	(await browser.newPage()).goto(`chrome-extension://${extensionId}/options.html#${port}`);
+	const optionsPage = await browser.newPage();
+	await optionsPage.goto(`chrome-extension://${extensionId}/options.html#${port}`);
 
-	const old_browser_close = browser.close;
+	const oldBrowserClose = browser.close;
 	browser.close = async () => {
-		for (const page of await browser.pages()) {
-			if (!page.url().startsWith(`chrome-extension://${extensionId}/options.html`)) {
-				await page.close();
+		if (browser.connected) {
+			const pages = await browser.pages().catch(() => [] as Page[]);
+			for (const page of pages) {
+				if (!page.url().startsWith(`chrome-extension://${extensionId}/options.html`)) {
+					await page.close().catch(() => {});
+				}
+			}
+			const extensionPage = pages.find((page) =>
+				page.url().startsWith(`chrome-extension://${extensionId}/options.html`)
+			);
+			if (extensionPage && !extensionPage.isClosed()) {
+				await extensionPage
+					.evaluate(async () => chrome.tabs.query({}))
+					.catch(() => {});
 			}
 		}
-		const extension = await getExtensionPage(browser);
-		await extension.evaluate(async () => {
-			return chrome.tabs.query({});
-		});
-		if (opts.closeDelay) {
-			await new Promise((r) => setTimeout(r, opts.closeDelay));
+		if (closeDelay) {
+			await new Promise((r) => setTimeout(r, closeDelay));
 		}
-		await old_browser_close.call(browser);
+		await oldBrowserClose.call(browser);
 	};
 
 	return browser;
@@ -159,25 +227,27 @@ export type BrowserMimeType =
 	| "video/WEBM;codecs=VP8,OPUS"
 	| "video/webm;codecs=vp9,opus"
 	| "video/webm;codecs=vp8,vp9,opus"
+	| "video/webm;codecs=h264"
+	| "video/webm;codecs=h264,opus"
+	| "video/webm;codecs=av1"
+	| "video/webm;codecs=av1,opus"
 	| "audio/webm"
 	| "audio/webm;codecs=opus"
 	| "audio/webm;codecs=pcm"
 	| "video/mp4"
+	| "video/mp4;codecs=avc1"
+	| "video/mp4;codecs=avc1,opus"
 	| "video/mp4;codecs=avc1,mp4a.40.2"
+	| "video/mp4;codecs=vp9,opus"
 	| "video/mp4;codecs=vp9,mp4a.40.2"
-	| "video/mp4;codecs=av01,mp4a.40.2";
+	| "video/mp4;codecs=av01,opus"
+	| "video/mp4;codecs=av01,mp4a.40.2"
+	| (string & {});
 
 export type Constraints = {
 	mandatory?: MediaTrackConstraints;
 	optional?: MediaTrackConstraints;
 };
-
-interface IPuppeteerStreamOpts {
-	onDestroy: () => Promise<void>;
-	highWaterMarkMB: number;
-	immediateResume: boolean;
-	port: number;
-}
 
 interface TabQueryOptions {
 	active?: boolean;
@@ -205,6 +275,10 @@ type WindowType = "normal" | "popup" | "panel" | "app" | "devtools";
 export interface getStreamOptions {
 	audio: boolean;
 	video: boolean;
+	/**
+	 * Route captured audio back to system speakers for real-time playback.
+	 */
+	audioPlayback?: boolean;
 	videoConstraints?: Constraints;
 	audioConstraints?: Constraints;
 	mimeType?: BrowserMimeType;
@@ -229,9 +303,12 @@ export interface getStreamOptions {
 	};
 }
 
-export async function getExtensionPage(browser: Browser) {
+export async function getExtensionPage(browser: Browser): Promise<Page> {
 	const extensionTarget = await browser.waitForTarget((target) => {
-		return target.type() === "page" && target.url().startsWith(`chrome-extension://${extensionId}/options.html`);
+		return (
+			target.type() === "page" &&
+			target.url().startsWith(`chrome-extension://${extensionId}/options.html`)
+		);
 	});
 	if (!extensionTarget) throw new Error("cannot load extension");
 
@@ -242,88 +319,125 @@ export async function getExtensionPage(browser: Browser) {
 }
 
 let mutex = false;
-let queue: Function[] = [];
+const queue: Array<() => void> = [];
 
-function lock() {
+function lock(): Promise<void> {
 	return new Promise((res) => {
 		if (!mutex) {
 			mutex = true;
-			return res(null);
+			res();
+			return;
 		}
 		queue.push(res);
 	});
 }
 
-function unlock() {
-	if (queue.length) queue.shift()();
+function unlock(): void {
+	const next = queue.shift();
+	if (next) next();
 	else mutex = false;
+}
+
+async function withLock<T>(fn: () => Promise<T>): Promise<T> {
+	await lock();
+	try {
+		return await fn();
+	} finally {
+		unlock();
+	}
 }
 
 export interface PuppeteerStream extends Transform {
 	stop: () => Promise<void>;
 }
 
-export async function getStream(page: Page, opts: getStreamOptions): Promise<PuppeteerStream> {
-	if (!opts.audio && !opts.video) throw new Error("At least audio or video must be true");
-	if (!opts.mimeType) {
-		if (opts.video) opts.mimeType = "video/webm";
-		else if (opts.audio) opts.mimeType = "audio/webm";
+export async function getStream(
+	page: Page,
+	opts: getStreamOptions
+): Promise<PuppeteerStream> {
+	if (!opts.audio && !opts.video) {
+		throw new Error("At least audio or video must be true");
 	}
-	if (!opts.frameSize) opts.frameSize = 20;
-	const retryPolicy = Object.assign({}, { each: 20, times: 3 }, opts.retry);
 
-	const extension = await getExtensionPage(page.browser());
+	const streamOpts: getStreamOptions = {
+		...opts,
+		mimeType: opts.mimeType || (opts.video ? "video/webm" : "audio/webm"),
+		frameSize: opts.frameSize ?? 20,
+	};
+	const retryPolicy = { each: 20, times: 3, ...streamOpts.retry };
+	const closeTimeout = streamOpts.streamConfig?.closeTimeout ?? 5000;
 
-	const highWaterMarkMB = opts.streamConfig?.highWaterMarkMB || 8;
+	const browser = page.browser();
+	const extension = await getExtensionPage(browser);
+
+	const highWaterMarkMB = streamOpts.streamConfig?.highWaterMarkMB || 8;
 	const index = currentIndex++;
 
-	await lock();
+	const tab = await withLock(async () => {
+		await page.bringToFront();
+		const tabs = await extension.evaluate(
+			async (query) => chrome.tabs.query(query),
+			streamOpts.tabQuery || { active: true }
+		);
+		return tabs[0];
+	});
 
-	await page.bringToFront();
-	const [tab] = await extension.evaluate(
-		async (x) => {
-			// @ts-ignore
-			return chrome.tabs.query(x);
-		},
-		opts.tabQuery || {
-			active: true,
-		}
-	);
-
-	unlock();
-	if (!tab) throw new Error("Cannot find tab, try providing your own tabQuery to getStream options");
+	if (!tab) {
+		throw new Error("Cannot find tab, try providing your own tabQuery to getStream options");
+	}
 
 	const stream = new Transform({
 		highWaterMark: 1024 * 1024 * highWaterMarkMB,
-		transform(chunk, encoding, callback) {
+		transform(chunk, _encoding, callback) {
 			callback(null, chunk);
 		},
 	}) as PuppeteerStream;
 
-	stream.stop = async () => {
-		if (!extension.isClosed() && extension.browser().isConnected()) {
-			// @ts-ignore
-			await extension.evaluate((index) => STOP_RECORDING(index), index).catch(() => {});
+	const wsServer = await wss;
+	let activeWs: WebSocket | undefined;
+	let closed = false;
+	let resolveStopped: (() => void) | undefined;
+	const stoppedPromise = new Promise<void>((resolve) => {
+		resolveStopped = resolve;
+	});
+
+	function finishStream() {
+		if (!stream.destroyed && !stream.readableEnded && !stream.writableEnded) {
+			stream.end();
 		}
-	};
+		resolveStopped?.();
+	}
+
+	function stopExtensionRecorder(): Promise<void> {
+		if (!extension.isClosed() && extension.browser().connected) {
+			return extension
+				.evaluate((idx) => (globalThis as any).STOP_RECORDING(idx), index)
+				.catch(() => {});
+		}
+		return Promise.resolve();
+	}
+
+	function close() {
+		if (closed) return;
+		closed = true;
+
+		wsServer.off("connection", onConnection);
+		page.off("close", close);
+		stream.off("close", close);
+
+		stopExtensionRecorder();
+
+		if (!activeWs || activeWs.readyState === WebSocket.CLOSED) {
+			finishStream();
+		}
+	}
 
 	function onConnection(ws: WebSocket, req: IncomingMessage) {
-		const url = new URL(`http://localhost:${port}${req.url}`);
-		if (url.searchParams.get("index") != index.toString()) return;
+		const url = new URL(`http://127.0.0.1:${port}${req.url}`);
+		if (url.searchParams.get("index") !== index.toString()) return;
 
-		async function close() {
-			if (!extension.isClosed() && extension.browser().isConnected()) {
-				// @ts-ignore
-				extension.evaluate((index) => STOP_RECORDING(index), index).catch(() => {});
-			}
-
-			if (ws.readyState === WebSocket.CLOSED) {
-				if (!stream.destroyed && !stream.readableEnded && !stream.writableEnded) {
-					stream.end();
-				}
-			}
-			(await wss).off("connection", onConnection);
-		}
+		activeWs = ws;
+		wsServer.off("connection", onConnection);
 
 		ws.on("message", (data) => {
 			if (!stream.destroyed && !stream.writableEnded) {
@@ -331,42 +445,78 @@ export async function getStream(page: Page, opts: getStreamOptions): Promise<Pup
 			}
 		});
 
-		ws.on("close", close);
-		page.on("close", close);
-		stream.on("close", close);
+		ws.once("close", () => {
+			finishStream();
+			close();
+		});
 	}
 
-	(await wss).on("connection", onConnection);
+	wsServer.on("connection", onConnection);
+	page.on("close", close);
+	stream.on("close", close);
 
-	await lock();
-	await page.bringToFront();
-	await assertExtensionLoaded(extension, retryPolicy);
+	stream.stop = async () => {
+		await stopExtensionRecorder();
 
-	// Invoke extension via keyboard command to grant activeTab (Ctrl/Command+Shift+Y)
-	const isMac = process.platform === 'darwin';
-	await page.keyboard.down(isMac ? 'Meta' : 'Control');
-	await page.keyboard.down('Shift');
-	await page.keyboard.press('KeyY');
-	await page.keyboard.up('Shift');
-	await page.keyboard.up(isMac ? 'Meta' : 'Control');
-	// Small delay to let Chrome register the invocation
-	await new Promise((r) => setTimeout(r, 100));
+		if (!activeWs || activeWs.readyState === WebSocket.CLOSED) {
+			finishStream();
+			close();
+			return;
+		}
 
-	await extension.evaluate(
-		// @ts-ignore
-		(settings) => START_RECORDING(settings),
-		{ ...opts, index, tabId: tab.id }
-	);
-	unlock();
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		try {
+			await Promise.race([
+				stoppedPromise,
+				new Promise<void>((resolve) => {
+					timer = setTimeout(() => {
+						if (activeWs && activeWs.readyState === WebSocket.OPEN) {
+							activeWs.close();
+						}
+						finishStream();
+						resolve();
+					}, closeTimeout);
+				}),
+			]);
+		} finally {
+			if (timer) clearTimeout(timer);
+		}
+	};
+
+	try {
+		await withLock(async () => {
+			await page.bringToFront();
+			await assertExtensionLoaded(extension, retryPolicy);
+
+			const extensions = await browser.extensions();
+			const ext = extensions.get(extensionId);
+			if (!ext) {
+				throw new Error(`Could not find loaded extension ${extensionId}`);
+			}
+			await ext.triggerAction(page);
+
+			await extension.evaluate(
+				(settings) => (globalThis as any).START_RECORDING(settings),
+				{ ...streamOpts, index, tabId: tab.id }
+			);
+		});
+	} catch (err) {
+		close();
+		throw err;
+	}
 
 	return stream;
 }
 
-async function assertExtensionLoaded(ext: Page, opt: getStreamOptions["retry"]) {
+async function assertExtensionLoaded(
+	ext: Page,
+	opt: { each: number; times: number }
+): Promise<void> {
 	const wait = (ms: number) => new Promise((res) => setTimeout(res, ms));
 	for (let currentTick = 0; currentTick < opt.times; currentTick++) {
-		// @ts-ignore
-		if (await ext.evaluate(() => typeof START_RECORDING === "function")) return;
+		if (await ext.evaluate(() => typeof (globalThis as any).START_RECORDING === "function")) {
+			return;
+		}
 		await wait(Math.pow(opt.each, currentTick));
 	}
 	throw new Error("Could not find START_RECORDING function in the browser context");

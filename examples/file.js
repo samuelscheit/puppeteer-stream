@@ -1,4 +1,4 @@
-const { launch, getStream } = require("../");
+const { launch, getStream, wss } = require("../");
 const fs = require("fs");
 const utils = require("../tests/_utils");
 
@@ -26,23 +26,29 @@ async function youtube(browser, i = 0) {
 	console.log("recording");
 
 	stream.pipe(file);
-	setTimeout(async () => {
-		stream.destroy();
-		file.close();
-		console.log("finished");
-		await page.close();
-	}, 1000 * 10);
+	await new Promise((r) => setTimeout(r, 1000 * 10));
+	await stream.stop();
+	file.close();
+	console.log("finished");
+	await page.close();
 }
 
 async function main() {
 	const browser = await launch({
 		executablePath: utils.getExecutablePath(),
-		headless: "new",
+		headless: true,
+		defaultViewport: {
+			width: 1920,
+			height: 1080,
+		},
 	});
 
-	for (let i = 0; i < 1; i++) {
-		youtube(browser, i).catch(console.error);
+	try {
+		await youtube(browser, 0);
+	} finally {
+		await browser.close();
+		(await wss).close();
 	}
 }
 
-main();
+main().catch(console.error);

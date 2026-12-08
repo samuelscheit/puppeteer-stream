@@ -1,12 +1,31 @@
 {
 	"name": "puppeteer-stream",
-	"version": "3.0.23",
-	"description": "",
+	"version": "4.0.0",
+	"description": "An Extension for Puppeteer to retrieve audio and/or video streams of a page",
 	"main": "dist/PuppeteerStream.js",
 	"types": "dist/PuppeteerStream.d.ts",
+	"exports": {
+		".": {
+			"types": "./dist/PuppeteerStream.d.ts",
+			"default": "./dist/PuppeteerStream.js"
+		}
+	},
+	"files": [
+		"dist",
+		"extension/manifest.json",
+		"extension/options.html",
+		"extension/options.js",
+		"extension/background.js",
+		"LICENSE",
+		"README.md"
+	],
+	"engines": {
+		"node": ">=22.12.0"
+	},
 	"scripts": {
 		"build": "tsc -p . && tsc -p extension",
-		"test": "node examples/file.js"
+		"prepublishOnly": "npm run build",
+		"test": "node --test tests/*.test.js"
 	},
 	"keywords": [
 		"puppeteer",
@@ -18,18 +37,18 @@
 	],
 	"author": "SamuelScheit",
 	"repository": {
+		"type": "git",
 		"url": "https://github.com/SamuelScheit/puppeteer-stream"
 	},
 	"license": "MIT",
 	"dependencies": {
-		"puppeteer-core": "^24.16.2",
-		"ws": "^8.17.1"
+		"puppeteer-core": "^25.18.1 || ^26.0.0",
+		"ws": "^8.23.0"
 	},
 	"devDependencies": {
-		"@types/chrome": "^0.0.272",
-		"@types/node": "^14.14.14",
-		"@types/puppeteer": "^5.4.2",
-		"@types/ws": "^8.5.10",
-		"typescript": "^4.5.5"
+		"@types/chrome": "^0.3.7",
+		"@types/node": "^22.19.0",
+		"@types/ws": "^8.18.2",
+		"typescript": "^5.9.3"
 	}
 }
